@@ -184,6 +184,7 @@ WHISPER_INITIAL_PROMPTS = {
 # package upgrade that bumps RELEASE_REVISION is picked up here.
 GIGAAM_VARIANT = "fp16"
 GIGAAM_REPO = "ai-babai/gigaam-multilingual-mlx"
+GIGAAM_ALLOW_PATTERNS = ("config.json", "manifest.json", "model.safetensors")
 
 GIGAAM_V3_REPO = "istupakov/gigaam-v3-onnx"
 GIGAAM_V3_REVISION = "322c3b29492673eb7d0b434bfa9dfb8653e34d02"
@@ -205,6 +206,54 @@ GIGAAM_V3_VAD_FILES = ("silero_vad.onnx",)
 # — mirror that.
 GIGAAM_CHUNK_SECONDS = 20.0
 GIGAAM_OVERLAP_SECONDS = 2.0
+
+# Name of the Hub-cache ref this app writes for every snapshot it needs.
+# ``snapshot_download`` records a ref only for branch/tag revisions; the
+# pinned commits used below would otherwise have none, so ``hf cache
+# prune`` would classify them as "detached" and delete the whole
+# repository. One stable ref per repository is rewritten on every
+# download: it protects the current revision without keeping revisions
+# that a bumped pin no longer uses alive forever.
+CACHE_REF = "dictate-mac"
+
+
+def _record_cache_ref(snapshot_path: str | Path) -> None:
+    """Write ``refs/<CACHE_REF>`` for a snapshot in the HF Hub cache.
+
+    ``huggingface_hub`` stores a ref only when the requested revision is
+    a branch or a tag. A download by commit hash — the app pins revisions
+    so upstream re-uploads cannot silently change behaviour — leaves the
+    snapshot without any ref, and ``hf cache prune`` treats such
+    revisions as detached and deletes them (the model the user is
+    running included). Record our own ref after every download.
+
+    The ref is per repository and rewritten to the current commit, so a
+    bumped pin releases the old revision for pruning instead of
+    accumulating every revision ever downloaded. Failure is a warning:
+    a read-only cache must not prevent dictation.
+    """
+    snapshot = Path(snapshot_path)
+    if snapshot.parent.name != "snapshots" or not snapshot.is_dir():
+        return
+    ref = snapshot.parent.parent / "refs" / CACHE_REF
+    commit = snapshot.name
+    try:
+        if ref.is_file() and ref.read_text().strip() == commit:
+            return
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        pending = ref.with_name(
+            f".{CACHE_REF}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            pending.write_text(commit)
+            os.replace(pending, ref)
+        finally:
+            pending.unlink(missing_ok=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "could not record Hub cache ref %s for %s: %s", CACHE_REF, commit, exc
+        )
+
 
 DEFAULT_API_TIMEOUT = 30.0
 DEFAULT_CHECK_TIMEOUT = 5.0
@@ -352,6 +401,7 @@ def _podlodka_model_path(model_kind: str) -> str:
             revision=PODLODKA_REVISION,
             allow_patterns=patterns,
         )
+    _record_cache_ref(root)
     path = str(Path(root) / variant)
     _podlodka_path_cache[model_kind] = path
     return path
@@ -373,6 +423,7 @@ def _local_model_path(model_kind: str = MODEL_KIND_LOCAL) -> str:
         )
     except Exception:  # noqa: BLE001 — first-time use, model not yet cached
         _local_path_cache = snapshot_download(repo_id=MODEL_REPO)
+    _record_cache_ref(_local_path_cache)
     return _local_path_cache
 
 
@@ -439,7 +490,7 @@ def _gigaam_model_cached() -> bool:
             repo_id=repo_id,
             revision=revision,
             local_files_only=True,
-            allow_patterns=["config.json", "manifest.json", "model.safetensors"],
+            allow_patterns=list(GIGAAM_ALLOW_PATTERNS),
         )
         return True
     except Exception:  # noqa: BLE001
@@ -451,11 +502,35 @@ def _download_gigaam() -> None:
     from huggingface_hub import snapshot_download
 
     repo_id, revision = _gigaam_repo_revision()
-    snapshot_download(
+    root = snapshot_download(
         repo_id=repo_id,
         revision=revision,
-        allow_patterns=["config.json", "manifest.json", "model.safetensors"],
+        allow_patterns=list(GIGAAM_ALLOW_PATTERNS),
     )
+    _record_cache_ref(root)
+
+
+def _pin_cached_gigaam() -> None:
+    """Record the app's ref for a GigaAM snapshot that is already on disk.
+
+    ``_download_gigaam`` pins its own download, but the
+    ``gigaam-multilingual-mlx`` package loader also fetches the artifact
+    itself (the ``warmup``/selftest paths go straight through the
+    loader). Resolve the cached snapshot and pin it once it exists.
+    """
+    from huggingface_hub import snapshot_download
+
+    repo_id, revision = _gigaam_repo_revision()
+    try:
+        root = snapshot_download(
+            repo_id=repo_id,
+            revision=revision,
+            local_files_only=True,
+            allow_patterns=list(GIGAAM_ALLOW_PATTERNS),
+        )
+    except Exception:  # noqa: BLE001 — not downloaded yet
+        return
+    _record_cache_ref(root)
 
 
 def _gigaam_v3_paths(*, local_files_only: bool) -> tuple[str, str]:
@@ -469,6 +544,7 @@ def _gigaam_v3_paths(*, local_files_only: bool) -> tuple[str, str]:
         allow_patterns=list(GIGAAM_V3_FILES),
         local_files_only=local_files_only,
     )
+    _record_cache_ref(asr_path)
     # Use the same wheel-provided ONNX model as the shared recording trim.
     # Besides avoiding a second download, this keeps both VAD passes on the
     # same Silero version. py2app keeps this resource on disk in the bundle.
@@ -599,6 +675,10 @@ def _load_gigaam():
         _ensure_utf8_locale()
         logger.info("loading gigaam-multilingual-mlx (%s) …", GIGAAM_VARIANT)
         _gigaam_model = _gigaam_load_model(variant=GIGAAM_VARIANT)
+        # The package loader may have downloaded the artifact itself
+        # (CLI warmup/selftest do not go through _download_gigaam), so
+        # record our cache ref now that the snapshot is on disk.
+        _pin_cached_gigaam()
         # Materialize the weights eagerly, mirroring the whisper path:
         # load_weights() only memory-maps the safetensors, so without
         # this the ~1.2 GB page-in cost lands on the user's FIRST

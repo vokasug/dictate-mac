@@ -1072,6 +1072,102 @@ def test_gigaam_v3_load_contract() -> Result:
     )
 
 
+def test_cache_ref_contract() -> Result:
+    """Pinned snapshots get the app's ref so `hf cache prune` keeps them.
+
+    `huggingface_hub` writes a ref only for branch/tag revisions; the app
+    pins commits, so without this ref `hf cache prune` deletes the model.
+    The ref must be one per repository (moved to the current commit, not
+    accumulated) and must be written by the download path itself.
+    """
+    from unittest import mock
+
+    import dictate_mac.transcriber as t
+
+    commit1 = "5245d60b52d4ae73d84b504920aa4fd8fae20ecd"
+    commit2 = "0123456789abcdef0123456789abcdef01234567"
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "models--example--pinned"
+        snap1 = repo / "snapshots" / commit1
+        (snap1 / "q8").mkdir(parents=True)
+        (snap1 / "q8" / "weights.safetensors").write_bytes(b"weights")
+
+        t._record_cache_ref(snap1)
+        ref = repo / "refs" / t.CACHE_REF
+        if not ref.is_file() or ref.read_text().strip() != commit1:
+            return Result(
+                "cache-ref-contract", False, f"ref not written: {ref}"
+            )
+
+        snap2 = repo / "snapshots" / commit2
+        snap2.mkdir()
+        t._record_cache_ref(snap2)
+        if ref.read_text().strip() != commit2:
+            return Result(
+                "cache-ref-contract", False, "ref did not move to the new commit"
+            )
+        stale = [
+            p.name
+            for p in ref.parent.iterdir()
+            if p.name != t.CACHE_REF
+        ]
+        if stale:
+            return Result(
+                "cache-ref-contract",
+                False,
+                f"stale refs accumulated: {stale}",
+            )
+
+        # The download path (not only the helper) must record the ref.
+        with (
+            mock.patch.object(t, "_local_path_cache", None),
+            mock.patch(
+                "huggingface_hub.snapshot_download", return_value=str(snap1)
+            ),
+        ):
+            got = t._local_model_path(t.MODEL_KIND_LOCAL)
+        if Path(got) != snap1:
+            return Result(
+                "cache-ref-contract", False, f"download path returned {got!r}"
+            )
+        if ref.read_text().strip() != commit1:
+            return Result(
+                "cache-ref-contract",
+                False,
+                "download path did not record the ref",
+            )
+
+        # The GigaAM package loader can download on its own (warmup and
+        # selftest bypass _download_gigaam); the load path must pin that
+        # snapshot too.
+        gigaam_snap = (
+            Path(tmp)
+            / "models--ai-babai--gigaam-multilingual-mlx"
+            / "snapshots"
+            / "1fe72b9ab529ed6d214d325f6f680dea08958c32"
+        )
+        gigaam_snap.mkdir(parents=True)
+        with mock.patch(
+            "huggingface_hub.snapshot_download", return_value=str(gigaam_snap)
+        ):
+            t._pin_cached_gigaam()
+        gigaam_ref = gigaam_snap.parent.parent / "refs" / t.CACHE_REF
+        if (
+            not gigaam_ref.is_file()
+            or gigaam_ref.read_text().strip() != gigaam_snap.name
+        ):
+            return Result(
+                "cache-ref-contract",
+                False,
+                "cached GigaAM snapshot was not pinned",
+            )
+    return Result(
+        "cache-ref-contract",
+        True,
+        "one ref per repo, moved on revision change, recorded by downloads",
+    )
+
+
 def test_gigaam_v3_longform_adapter() -> Result:
     from types import SimpleNamespace
     from unittest import mock
@@ -1691,6 +1787,7 @@ def run_all(*, with_mic: bool = True, language: str = "auto") -> List[Result]:
         test_gigaam_dispatch,
         test_gigaam_v3_dispatch,
         test_gigaam_v3_load_contract,
+        test_cache_ref_contract,
         test_gigaam_v3_longform_adapter,
         test_whisper_decode_options,
         test_gigaam_chunking,

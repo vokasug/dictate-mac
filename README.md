@@ -91,14 +91,14 @@ GitHub release, copy it into `/Applications`, and open it.
 
 ### 1. Download
 
-[`DictateMac-v0.10.3-macos.zip`](https://github.com/vokasug/dictate-mac/releases/latest/download/DictateMac-v0.10.3-macos.zip)
+[`DictateMac-v0.10.4-macos.zip`](https://github.com/vokasug/dictate-mac/releases/latest/download/DictateMac-v0.10.4-macos.zip)
 from the [latest release](https://github.com/vokasug/dictate-mac/releases/latest).
 Compressed download is ~104 MB; the extracted `.app` is ~302 MB.
 
 Verify the download with the bundled `.sha256`:
 
 ```bash
-shasum -a 256 DictateMac-v0.10.3-macos.zip
+shasum -a 256 DictateMac-v0.10.4-macos.zip
 # compare with the contents of the .sha256 file from the same release
 ```
 
@@ -107,7 +107,7 @@ shasum -a 256 DictateMac-v0.10.3-macos.zip
 Double-click the zip in Finder, or from a terminal:
 
 ```bash
-open DictateMac-v0.10.3-macos.zip   # expands to ./DictateMac.app
+open DictateMac-v0.10.4-macos.zip   # expands to ./DictateMac.app
 mv DictateMac.app /Applications/   # optional — keeps the .app
                                   # alongside your other apps
 open /Applications/DictateMac.app
@@ -466,6 +466,15 @@ in the **Transcribing** step.
   Pauses preserved by the recording trim stay in one recognition context;
   200 ms of speech padding protects phrase onsets and punctuation.
 - **Restart on switch:** same as the other local backends.
+
+> **Hub cache safety.** Local weights are fetched by pinned commit
+> (the stock Whisper model by its default branch, GigaAM by its
+> release tag). After every download the app writes its own ref,
+> `refs/dictate-mac`, into the repository's cache directory, so
+> `hf cache prune` no longer sees the snapshot as detached and
+> deletes the model it is about to use. One ref per repository is
+> kept and rewritten when a pinned revision moves, so an old
+> snapshot becomes prunable instead of accumulating forever.
 
 ### API
 
