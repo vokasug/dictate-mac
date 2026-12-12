@@ -1055,20 +1055,27 @@ def test_gigaam_v3_load_contract() -> Result:
         "/pinned-asr",
         quantization="int8",
         providers=["CPUExecutionProvider"],
+        sess_options=mock.ANY,
     )
     load_vad.assert_called_once_with(
-        "silero", vad_path, providers=["CPUExecutionProvider"]
+        "silero", vad_path, providers=["CPUExecutionProvider"], sess_options=mock.ANY
     )
+    # The arena keeps the peak activation memory of the largest dictation
+    # alive until the session is destroyed, so it must stay off.
+    if load_model.call_args.kwargs["sess_options"].enable_cpu_mem_arena:
+        return Result("gigaam-v3-load-contract", False, "CPU memory arena left enabled")
     asr.with_vad.assert_called_once_with(
         vad,
         min_silence_duration_ms=700,
         max_speech_duration_s=30,
         speech_pad_ms=200,
+        batch_size=1,
     )
     return Result(
         "gigaam-v3-load-contract",
         True,
-        "pinned ASR + Silero VAD (700 ms split, 30 s max, 200 ms pad)",
+        "pinned ASR + Silero VAD (700 ms split, 30 s max, 200 ms pad, "
+        "batch 1, arena off)",
     )
 
 
