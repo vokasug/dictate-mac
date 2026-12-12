@@ -704,16 +704,30 @@ def _load_gigaam_v3():
         asr_path, vad_path = _gigaam_v3_paths(local_files_only=True)
 
         import onnx_asr
+        import onnxruntime as rt
 
         providers = ["CPUExecutionProvider"]
+        # Memory for activations must go back to the OS after every
+        # dictation. With the default CPU arena ONNX Runtime keeps the
+        # peak of the largest run alive until the session is destroyed
+        # (measured: +20 MB after a 12 s dictation, +155 MB after 60 s),
+        # and its default VAD batch of 8 padded segments multiplies that
+        # peak. Turning the arena off and decoding one segment at a time
+        # keeps the model resident and leaves only a few MB after a
+        # dictation instead of the growing high-water mark.
+        sess_options = rt.SessionOptions()
+        sess_options.enable_cpu_mem_arena = False
         logger.info("loading GigaAM v3 E2E RNNT INT8 …")
         asr = onnx_asr.load_model(
             "gigaam-v3-e2e-rnnt",
             asr_path,
             quantization="int8",
             providers=providers,
+            sess_options=sess_options,
         )
-        vad = onnx_asr.load_vad("silero", vad_path, providers=providers)
+        vad = onnx_asr.load_vad(
+            "silero", vad_path, providers=providers, sess_options=sess_options
+        )
         # The shared recording trim keeps internal pauses at 600 ms. The
         # default 100 ms VAD split would decode each such pause as a new
         # utterance, producing false sentence breaks and losing 5.3-style
@@ -724,6 +738,7 @@ def _load_gigaam_v3():
             min_silence_duration_ms=700,
             max_speech_duration_s=30,
             speech_pad_ms=200,
+            batch_size=1,
         )
         dt = time.perf_counter() - t0
         logger.info("gigaam v3 model loaded in %.1fs (will stay in RAM)", dt)
