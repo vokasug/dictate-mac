@@ -13,10 +13,14 @@
 #        - install silero_vad / mlx_whisper.timing stubs
 #          into the bundle
 #        - strip unused packages, .pyi stubs, __pycache__, metadata
+#        - scrub build-host paths from bytecode constants in
+#          python313.zip and loose .pyc/.pyo files
 #        - rewrite __boot__.py to use RESOURCEPATH
 #        - rewrite PythonExecutable in Info.plist to @executable_path
 #          (removes the developer's venv path from the shipped bundle)
-#        - re-sign the bundle ad-hoc with codesign
+#        - re-sign the bundle ad-hoc with codesign after all edits
+#        - audit every file and zip member, failing the build if any
+#          build-host path remains
 #      See setup.py's per-step comments for the full description.
 #
 # Usage:

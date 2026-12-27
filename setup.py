@@ -154,6 +154,301 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 APP = ["src/dictate_mac/__main__.py"]
 ICNS_FILE = PROJECT_ROOT / "assets" / "DictateMac.icns"
 
+# Fallbacks for paths that are not one of the active build roots, but still
+# identify a local account or an ephemeral build directory inside bytecode.
+# They are applied only to Python code objects, never to arbitrary binaries:
+# vendored wheels can legitimately contain a CI builder's path in debug data
+# or an SBOM, and that is not the path of the machine producing this release.
+_PATH_SEGMENT = r"[^/\s\"'()\[\]{},;:]+"
+_USER_HOME_RE = re.compile(
+    rf"/(?:Users|home)/{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*"
+)
+_BUILD_TMP_RE = re.compile(
+    rf"/(?:private/)?var/folders/{_PATH_SEGMENT}/{_PATH_SEGMENT}"
+    rf"/T(?:/{_PATH_SEGMENT})*"
+)
+_USER_HOME_BYTES_RE = re.compile(
+    rb"/(?:Users|home)/[^/\s\"'()\[\]{},;:]+"
+    rb"(?:/[^/\s\"'()\[\]{},;:]+)*"
+)
+_BUILD_TMP_BYTES_RE = re.compile(
+    rb"/(?:private/)?var/folders/[^/\s\"'()\[\]{},;:]+"
+    rb"/[^/\s\"'()\[\]{},;:]+/T(?:/[^/\s\"'()\[\]{},;:]+)*"
+)
+
+
+def _build_path_replacements() -> list[tuple[str, str]]:
+    """Return build-host path prefixes and the neutral labels replacing them.
+
+    The list is derived from the *current* build process rather than from
+    the machine owner's name, so the same code works for any developer and
+    CI runner. Prefixes are ordered longest-first so a project checkout
+    inside ``$HOME`` becomes ``<project>`` instead of ``<home>/...``.
+    """
+    import sysconfig
+    import tempfile
+
+    replacements: dict[str, str] = {}
+
+    def remember(path: object, label: str) -> None:
+        if not isinstance(path, (str, os.PathLike)):
+            return
+        value = os.fspath(path).rstrip("/")
+        if len(value) <= 1:
+            return
+        replacements.setdefault(value, label)
+
+    remember(sys.prefix, "<venv>")
+    remember(sys.exec_prefix, "<venv>")
+    remember(sys.base_prefix, "<python>")
+    remember(sys.base_exec_prefix, "<python>")
+    remember(PROJECT_ROOT, "<project>")
+    for key in ("abs_srcdir", "abs_builddir"):
+        remember(sysconfig.get_config_var(key), "<build-src>")
+    remember(os.environ.get("HOME"), "<home>")
+    remember(Path.home(), "<home>")
+    temporary_dir = tempfile.gettempdir()
+    remember(temporary_dir, "<tmp>")
+    remember(Path(temporary_dir).resolve(), "<tmp>")
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        remember(os.environ.get(key), "<tmp>")
+
+    return sorted(
+        replacements.items(),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+
+
+def _scrub_path_text(
+    value: str, replacements: list[tuple[str, str]]
+) -> str:
+    for prefix, label in replacements:
+        value = value.replace(prefix, label)
+    value = _USER_HOME_RE.sub("<home>", value)
+    return _BUILD_TMP_RE.sub("<tmp>", value)
+
+
+def _scrub_path_bytes(
+    value: bytes, replacements: list[tuple[str, str]]
+) -> bytes:
+    for prefix, label in replacements:
+        value = value.replace(
+            prefix.encode("utf-8"),
+            label.encode("utf-8"),
+        )
+    value = _USER_HOME_BYTES_RE.sub(b"<home>", value)
+    return _BUILD_TMP_BYTES_RE.sub(b"<tmp>", value)
+
+
+def _sanitize_code_object(
+    code: object, replacements: list[tuple[str, str]]
+):
+    """Recursively replace build-host paths in a code object."""
+    import types
+
+    def scrub_constant(value: object) -> tuple[object, bool]:
+        if isinstance(value, str):
+            scrubbed = _scrub_path_text(value, replacements)
+            return scrubbed, scrubbed != value
+        if isinstance(value, bytes):
+            scrubbed = _scrub_path_bytes(value, replacements)
+            return scrubbed, scrubbed != value
+        if isinstance(value, types.CodeType):
+            return _sanitize_code_object(value, replacements)
+        if isinstance(value, tuple):
+            items: list[object] = []
+            changed = False
+            for item in value:
+                scrubbed_item, item_changed = scrub_constant(item)
+                items.append(scrubbed_item)
+                changed = changed or item_changed
+            return tuple(items), changed
+        if isinstance(value, frozenset):
+            items = set()
+            changed = False
+            for item in value:
+                scrubbed_item, item_changed = scrub_constant(item)
+                items.add(scrubbed_item)
+                changed = changed or item_changed
+            return frozenset(items), changed
+        return value, False
+
+    filename = code.co_filename  # type: ignore[attr-defined]
+    new_filename = filename
+    if os.path.isabs(filename):
+        # Absolute co_filenames leak the checkout/venv layout even after the
+        # prefix itself is gone. The zip has no source tree to point at, so
+        # a virtual basename is both sufficient and non-identifying.
+        new_filename = f"<bytecode>/{Path(filename).name}"
+    else:
+        new_filename = _scrub_path_text(filename, replacements)
+
+    constants: list[object] = []
+    changed = new_filename != filename
+    for value in code.co_consts:  # type: ignore[attr-defined]
+        scrubbed_value, value_changed = scrub_constant(value)
+        constants.append(scrubbed_value)
+        changed = changed or value_changed
+
+    if not changed:
+        return code, False
+    sanitized = code.replace(  # type: ignore[attr-defined]
+        co_filename=new_filename,
+        co_consts=tuple(constants),
+    )
+    return sanitized, True
+
+
+def _bytecode_has_build_paths(
+    data: bytes, replacements: list[tuple[str, str]]
+) -> bool:
+    if any(
+        prefix.encode("utf-8") in data for prefix, _ in replacements
+    ):
+        return True
+    return bool(
+        _USER_HOME_BYTES_RE.search(data)
+        or _BUILD_TMP_BYTES_RE.search(data)
+    )
+
+
+def _sanitize_pyc_bytes(
+    data: bytes,
+    replacements: list[tuple[str, str]] | None = None,
+) -> tuple[bytes, bool]:
+    """Scrub build-host paths embedded in one ``.pyc``/``.pyo`` payload.
+
+    Removing ``__pycache__`` trees is not enough: py2app intentionally
+    ships sourceless top-level modules, and a code object's constants can
+    carry the build interpreter's prefix (notably
+    ``_sysconfigdata__darwin_darwin.pyc``). Patch those constants instead
+    of dropping the module, which would break ``sysconfig``.
+    """
+    import importlib.util
+    import marshal
+    import types
+
+    if replacements is None:
+        replacements = _build_path_replacements()
+    if not _bytecode_has_build_paths(data, replacements):
+        return data, False
+    if len(data) <= 16:
+        raise ValueError("bytecode payload is too short to have a pyc header")
+    if data[:4] != importlib.util.MAGIC_NUMBER:
+        raise ValueError(
+            "cannot scrub bytecode compiled for another Python version"
+        )
+
+    # PEP 552 headers are 16 bytes (magic + flags + source metadata).
+    # Keep the original header so zipimport still sees the same pyc kind.
+    code = marshal.loads(data[16:])
+    if not isinstance(code, types.CodeType):
+        raise ValueError("pyc payload does not contain a code object")
+    sanitized, changed = _sanitize_code_object(code, replacements)
+    if not changed:
+        return data, False
+    return data[:16] + marshal.dumps(sanitized), True
+
+
+def _sanitize_loose_bytecode(app_dist: Path) -> None:
+    """Scrub build-host paths from sourceless ``.pyc`` files outside the zip."""
+    replacements = _build_path_replacements()
+    scrubbed: list[str] = []
+    for pattern in ("*.pyc", "*.pyo"):
+        for path in sorted(app_dist.rglob(pattern)):
+            if path.is_symlink() or not path.is_file():
+                continue
+            original = path.read_bytes()
+            cleaned, changed = _sanitize_pyc_bytes(original, replacements)
+            if changed:
+                path.write_bytes(cleaned)
+                scrubbed.append(str(path.relative_to(app_dist)))
+    if scrubbed:
+        print(
+            f"  scrubbed build-host paths from {len(scrubbed)} loose "
+            f"bytecode file(s) (first: {scrubbed[0]})"
+        )
+
+
+def _assert_no_build_paths(app_dist: Path) -> None:
+    """Fail the build if a final release file still exposes build paths.
+
+    Checks every regular file and every member of every zip in the bundle,
+    including compressed data that a plain filesystem grep would miss.
+    """
+    import io
+    import zipfile
+
+    replacements = _build_path_replacements()
+    needles = [
+        (prefix.encode("utf-8"), label) for prefix, label in replacements
+    ]
+    leaks: set[tuple[str, str]] = set()
+
+    def scan(
+        blob: bytes, location: str, *, bytecode: bool = False
+    ) -> None:
+        for needle, label in needles:
+            if needle in blob:
+                leaks.add((location, label))
+        if bytecode:
+            # Broader patterns catch stale build roots from a previous
+            # interpreter or a temporary directory we did not derive above.
+            if _USER_HOME_BYTES_RE.search(blob):
+                leaks.add((location, "<home>"))
+            if _BUILD_TMP_BYTES_RE.search(blob):
+                leaks.add((location, "<tmp>"))
+
+    for path in sorted(app_dist.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        relative = str(path.relative_to(app_dist))
+        data = path.read_bytes()
+        is_bytecode = path.suffix.lower() in (".pyc", ".pyo")
+        scan(data, relative, bytecode=is_bytecode)
+        if path.suffix.lower() != ".zip":
+            continue
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for info in archive.infolist():
+                    member = f"{relative}:{info.filename}"
+                    member_is_bytecode = info.filename.endswith(
+                        (".pyc", ".pyo")
+                    )
+                    scan(
+                        info.filename.encode("utf-8"),
+                        member,
+                        bytecode=member_is_bytecode,
+                    )
+                    if not info.is_dir():
+                        scan(
+                            archive.read(info),
+                            member,
+                            bytecode=member_is_bytecode,
+                        )
+        except zipfile.BadZipFile as exc:
+            raise RuntimeError(
+                f"cannot audit {relative}: invalid zip archive"
+            ) from exc
+
+    if leaks:
+        details = "\n".join(
+            f"  - {location} ({label})"
+            for location, label in sorted(leaks)[:20]
+        )
+        extra = (
+            f"\n  ... and {len(leaks) - 20} more"
+            if len(leaks) > 20
+            else ""
+        )
+        raise RuntimeError(
+            "build-host path leak(s) detected in the release bundle:\n"
+            f"{details}{extra}\n"
+            "Scrub them before signing/uploading the release."
+        )
+    print("  privacy audit: no build-host paths in the bundle")
+
 
 def _pre_patch_source_venv() -> dict[Path, Path]:
     """Replace source-venv wheel copies of stubbed modules BEFORE py2app
@@ -296,6 +591,8 @@ def _extract_native_runtime_libs(app_dist: Path) -> None:
     2. Removes ALL zip entries for ``mlx/`` so the namespace package
        is only visible through the on-disk directory (which has the
        ``core.cpython-313-darwin.so`` we need).
+    3. Scrubs build-host paths from the code constants of every
+       surviving top-level ``.pyc`` before writing the zip back.
     """
     import shutil
     import tempfile
@@ -402,8 +699,10 @@ def _extract_native_runtime_libs(app_dist: Path) -> None:
     # Additional zip prefixes/suffixes dropped in the same single
     # rewrite pass: stdlib test/ data, dSYM debug symbols, the heavy
     # transitive wheels the stubs made unreachable, and every
-    # __pycache__/ (the .pyc headers embed the build machine's absolute
-    # source paths — a developer-home leak in the shipped bundle).
+    # __pycache__/. Surviving top-level .pyc files (py2app deliberately
+    # ships sourceless modules) still carry build-host strings in their
+    # code constants — _sysconfigdata__darwin_darwin.pyc is the main
+    # offender — so each one is scrubbed before it is written back.
     zip_strip_prefixes = (
         "test/",
         "objc/_objc.cpython-313-darwin.so.dSYM/",
@@ -455,6 +754,8 @@ def _extract_native_runtime_libs(app_dist: Path) -> None:
     # Rewrite the zip without the removed/stripped entries — the
     # ZipImporter would otherwise shadow the on-disk packages, and the
     # stdlib test/ + __pycache__ entries are dead weight either way.
+    path_replacements = _build_path_replacements()
+    sanitized_bytecode = 0
     tmp_fd, tmp_name = tempfile.mkstemp(
         dir=str(zip_path.parent), suffix=".tmp.zip"
     )
@@ -482,7 +783,14 @@ def _extract_native_runtime_libs(app_dist: Path) -> None:
             if matched is not None:
                 stripped[matched] = stripped.get(matched, 0) + 1
                 continue
-            dst.writestr(item, src.read(item.filename))
+            payload = src.read(item.filename)
+            if item.filename.endswith((".pyc", ".pyo")):
+                payload, changed = _sanitize_pyc_bytes(
+                    payload, path_replacements
+                )
+                if changed:
+                    sanitized_bytecode += 1
+            dst.writestr(item, payload)
     shutil.move(str(tmp_path), str(zip_path))
     extra = [
         f"{p} ({n} entries)"
@@ -491,6 +799,11 @@ def _extract_native_runtime_libs(app_dist: Path) -> None:
     ]
     if extra:
         print(f"  stripped from python313.zip: {', '.join(extra)}")
+    if sanitized_bytecode:
+        print(
+            f"  scrubbed build-host paths from {sanitized_bytecode} "
+            "bytecode file(s) in python313.zip"
+        )
 
     if extracted:
         print(
@@ -627,7 +940,9 @@ def _strip_info_plist_paths(app_dist: Path) -> None:
     the bundle with ``codesign --force --deep --sign -`` immediately
     after the patch.
 
-    No-op (no patch, no re-sign) if the field is already clean.
+    Signing is unconditional: the post-build pipeline has already modified
+    resources inside the bundle, so even an already-clean ``Info.plist``
+    still needs a fresh signature.
     """
     import re as _re
     import subprocess
@@ -644,20 +959,20 @@ def _strip_info_plist_paths(app_dist: Path) -> None:
         r"\1@executable_path/../Frameworks/Python.framework/Versions/3.13/Python\3"
     )
     patched, n = pattern.subn(replacement, original, count=1)
-    if n == 0:
-        print("  no PythonExecutable path leak in Info.plist — skipping")
-        return
-    plist.write_text(patched)
-    print(
-        f"  rewrote PythonExecutable in Info.plist to @executable_path "
-        f"({n} occurrence)"
-    )
+    if n:
+        plist.write_text(patched)
+        print(
+            f"  rewrote PythonExecutable in Info.plist to @executable_path "
+            f"({n} occurrence)"
+        )
+    else:
+        print("  no PythonExecutable path leak in Info.plist")
 
-    # The post-build patch above invalidates the embedded code-signature
-    # (it hashes Info.plist contents, and we just changed them). Re-apply
-    # ad-hoc signing so Gatekeeper sees a consistent bundle. Without
-    # this, ``spctl --assess`` rejects the bundle, and TCC silently
-    # denies permission prompts at runtime.
+    # Post-build edits invalidate the embedded code-signature (it hashes
+    # Info.plist and the resources we rewrote). Re-apply ad-hoc signing so
+    # Gatekeeper sees a consistent bundle. Without this, ``spctl --assess``
+    # rejects the bundle, and TCC silently denies permission prompts at
+    # runtime.
     try:
         subprocess.run(
             [
@@ -1350,8 +1665,10 @@ def main() -> None:
         _install_silero_vad_stub(app_dist)
         _install_timing_stub(app_dist)
         _strip_bundle_junk(app_dist)
+        _sanitize_loose_bytecode(app_dist)
         _rewrite_boot_script(app_dist)
         _strip_info_plist_paths(app_dist)
+        _assert_no_build_paths(app_dist)
 
 
 if __name__ == "__main__":

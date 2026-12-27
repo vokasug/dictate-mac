@@ -221,7 +221,9 @@ open dist/DictateMac.app
 
 `./build.sh` regenerates the `.icns` icon and runs `py2app.build_app`.
 The result is fully self-contained — everything except the selected
-local ASR weights (downloaded at first launch) is bundled.
+local ASR weights (downloaded at first launch) is bundled. A final
+privacy audit fails the build if any release file still embeds a
+build-machine path.
 **Bundle size: ~302 MB with uv CPython 3.13.** Dev-side details (stubs, post-build strip
 pass, install_name / signature rewrites) are documented inline in
 `setup.py` and `build.sh`.
@@ -838,6 +840,13 @@ obvious from any single file:
 - **No secrets or personal data in tracked files** — no real
   credentials, endpoints, names, or `/Users/<name>/…` paths;
   placeholders (`<your-host>`, `~/…`) only.
+- **Shipped bytecode must not reveal the build machine** — py2app
+  ships sourceless `.pyc` files inside `python313.zip`; removing
+  `__pycache__` is not enough because code constants can still hold
+  the builder's Python prefix (notably
+  `_sysconfigdata__darwin_darwin.pyc`). `setup.py` scrubs them and
+  its final audit fails the build if any build-host path remains in
+  any file or zip member.
 - Keep this README describing the **current** state only — no
   changelogs or work history — and update it together with any
   change that alters behaviour.
