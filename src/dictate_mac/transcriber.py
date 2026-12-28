@@ -23,9 +23,11 @@ Four paths produce text from a mono 16 kHz float32 buffer:
   dedicated MLX thread, resident in RAM, ``mx.clear_cache`` after
   each transcription. The model is a fixed multilingual CTC — it
   has no language parameter, so ``language`` is ignored on this path.
-* ``_transcribe_gigaam_v3`` runs the INT8 ONNX conversion of GigaAM v3
-  E2E RNNT through ``onnx-asr`` on CPU, with Silero VAD segmentation
-  for long-form audio. Output includes punctuation and normalization.
+* ``_transcribe_gigaam_v4`` runs the INT8 ONNX conversion of GigaAM v4
+  E2E RNNT through ``onnx-asr`` on CPU. Output includes punctuation and
+  normalization. Long recordings are decoded as overlapping 30 s windows
+  and stitched at word-timestamp boundaries, so a window seam never cuts
+  a word and each side of the seam has surrounding speech context.
 * ``_transcribe_api`` POSTs a 16 kHz mono WAV to an
   OpenAI-compatible ``/v1/audio/transcriptions`` endpoint, passing the
   model id and bearer token the user configured in the menu bar.
@@ -66,7 +68,7 @@ from dictate_mac.audio import SAMPLE_RATE as _ASR_SAMPLE_RATE
 from dictate_mac.config import (
     MODEL_KIND_API,
     MODEL_KIND_GIGAAM,
-    MODEL_KIND_GIGAAM_V3_E2E_RNNT,
+    MODEL_KIND_GIGAAM_V4_E2E_RNNT,
     MODEL_KIND_LOCAL,
     MODEL_KIND_PODLODKA_FP16,
     MODEL_KIND_PODLODKA_Q8,
@@ -186,24 +188,33 @@ GIGAAM_VARIANT = "fp16"
 GIGAAM_REPO = "ai-babai/gigaam-multilingual-mlx"
 GIGAAM_ALLOW_PATTERNS = ("config.json", "manifest.json", "model.safetensors")
 
-GIGAAM_V3_REPO = "istupakov/gigaam-v3-onnx"
-GIGAAM_V3_REVISION = "322c3b29492673eb7d0b434bfa9dfb8653e34d02"
-GIGAAM_V3_FILES = (
+GIGAAM_V4_REPO = "istupakov/gigaam-v4-onnx"
+GIGAAM_V4_REVISION = "8dc5855a691fb7f77081a46bf74c33980647c137"
+GIGAAM_V4_FILES = (
     "config.json",
-    "v3_e2e_rnnt_encoder.int8.onnx",
-    "v3_e2e_rnnt_decoder.int8.onnx",
-    "v3_e2e_rnnt_joint.int8.onnx",
-    "v3_e2e_rnnt_vocab.txt",
+    "v4_rnnt_encoder.int8.onnx",
+    "v4_rnnt_e2e_decoder.int8.onnx",
+    "v4_rnnt_e2e_joint.int8.onnx",
+    "v4_rnnt_e2e_vocab.txt",
     "LICENSE.txt",
 )
-GIGAAM_V3_VAD_FILES = ("silero_vad.onnx",)
 
-# Long-buffer decoding window for the GigaAM path. The conformer is
-# trained on ~20 s utterances; feeding a multi-minute buffer in one
-# shot degrades recognition progressively with position (rotary
-# attention outside its training length) and costs O(T^2) attention
-# memory. The package's own CLI/server chunk at 20 s with 2 s overlap
-# — mirror that.
+# GigaAM v4's encoder uses full self-attention: memory grows steeply with
+# one-shot segment length (about 1.25 GB at 60 s, 2.9 GB at 120 s, 11 GB
+# at 300 s, and quality degrades at the top end). Decode short windows
+# instead, but give every window 5 s of real audio context on both sides
+# and keep only words whose midpoint lies in its 20 s core. Neighbours
+# overlap in the kept output by zero words, while every boundary word is
+# predicted with both preceding and following context.
+GIGAAM_V4_WINDOW_SECONDS = 30.0
+GIGAAM_V4_CONTEXT_SECONDS = 5.0
+
+# Long-buffer decoding window for the GigaAM multilingual CTC (MLX)
+# path. The conformer is trained on ~20 s utterances; feeding a
+# multi-minute buffer in one shot degrades recognition progressively with
+# position (rotary attention outside its training length) and costs
+# O(T^2) attention memory. The package's own CLI/server chunk at 20 s
+# with 2 s overlap — mirror that.
 GIGAAM_CHUNK_SECONDS = 20.0
 GIGAAM_OVERLAP_SECONDS = 2.0
 
@@ -273,9 +284,9 @@ _gigaam_model = None
 _gigaam_lock = threading.Lock()
 _gigaam_first_call_done = False
 
-_gigaam_v3_model = None
-_gigaam_v3_lock = threading.Lock()
-_gigaam_v3_first_call_done = False
+_gigaam_v4_model = None
+_gigaam_v4_lock = threading.Lock()
+_gigaam_v4_first_call_done = False
 
 _warmup_thread: Optional[threading.Thread] = None
 _warmup_lock = threading.Lock()
@@ -309,13 +320,13 @@ def _do_warmup_blocking() -> None:
     """Run the actual download + load. Runs on the background thread."""
     kind = _warmup_kind
     try:
-        if kind == MODEL_KIND_GIGAAM_V3_E2E_RNNT:
-            if not _gigaam_v3_model_cached():
-                _emit("downloading", GIGAAM_V3_REPO)
-                logger.info("downloading %s (INT8) …", GIGAAM_V3_REPO)
-                _download_gigaam_v3()
+        if kind == MODEL_KIND_GIGAAM_V4_E2E_RNNT:
+            if not _gigaam_v4_model_cached():
+                _emit("downloading", GIGAAM_V4_REPO)
+                logger.info("downloading %s (INT8) …", GIGAAM_V4_REPO)
+                _download_gigaam_v4()
             _emit("loading", "")
-            _load_gigaam_v3()
+            _load_gigaam_v4()
         elif kind == MODEL_KIND_GIGAAM:
             if not _gigaam_model_cached():
                 _emit("downloading", GIGAAM_REPO)
@@ -429,8 +440,8 @@ def _local_model_path(model_kind: str = MODEL_KIND_LOCAL) -> str:
 
 def is_model_cached(model_kind: str = MODEL_KIND_LOCAL) -> bool:
     """True if the given local model is already in the HF cache."""
-    if model_kind == MODEL_KIND_GIGAAM_V3_E2E_RNNT:
-        return _gigaam_v3_model_cached()
+    if model_kind == MODEL_KIND_GIGAAM_V4_E2E_RNNT:
+        return _gigaam_v4_model_cached()
     if model_kind == MODEL_KIND_GIGAAM:
         return _gigaam_model_cached()
     if model_kind in PODLODKA_VARIANTS:
@@ -533,37 +544,29 @@ def _pin_cached_gigaam() -> None:
     _record_cache_ref(root)
 
 
-def _gigaam_v3_paths(*, local_files_only: bool) -> tuple[str, str]:
-    from importlib import resources as impresources
-
+def _gigaam_v4_path(*, local_files_only: bool) -> str:
     from huggingface_hub import snapshot_download
 
     asr_path = snapshot_download(
-        repo_id=GIGAAM_V3_REPO,
-        revision=GIGAAM_V3_REVISION,
-        allow_patterns=list(GIGAAM_V3_FILES),
+        repo_id=GIGAAM_V4_REPO,
+        revision=GIGAAM_V4_REVISION,
+        allow_patterns=list(GIGAAM_V4_FILES),
         local_files_only=local_files_only,
     )
     _record_cache_ref(asr_path)
-    # Use the same wheel-provided ONNX model as the shared recording trim.
-    # Besides avoiding a second download, this keeps both VAD passes on the
-    # same Silero version. py2app keeps this resource on disk in the bundle.
-    vad_path = str(impresources.files("silero_vad.data"))
-    return asr_path, vad_path
+    return asr_path
 
 
-def _gigaam_v3_model_cached() -> bool:
+def _gigaam_v4_model_cached() -> bool:
     try:
-        asr_path, vad_path = _gigaam_v3_paths(local_files_only=True)
+        asr_path = _gigaam_v4_path(local_files_only=True)
     except Exception:  # noqa: BLE001
         return False
-    return all((Path(asr_path) / name).is_file() for name in GIGAAM_V3_FILES) and all(
-        (Path(vad_path) / name).is_file() for name in GIGAAM_V3_VAD_FILES
-    )
+    return all((Path(asr_path) / name).is_file() for name in GIGAAM_V4_FILES)
 
 
-def _download_gigaam_v3() -> None:
-    _gigaam_v3_paths(local_files_only=False)
+def _download_gigaam_v4() -> None:
+    _gigaam_v4_path(local_files_only=False)
 
 
 def _release_whisper_slot() -> None:
@@ -691,17 +694,17 @@ def _load_gigaam():
         return _gigaam_model
 
 
-def _load_gigaam_v3():
-    global _gigaam_v3_model
-    if _gigaam_v3_model is not None:
-        return _gigaam_v3_model
-    with _gigaam_v3_lock:
-        if _gigaam_v3_model is not None:
-            return _gigaam_v3_model
+def _load_gigaam_v4():
+    global _gigaam_v4_model
+    if _gigaam_v4_model is not None:
+        return _gigaam_v4_model
+    with _gigaam_v4_lock:
+        if _gigaam_v4_model is not None:
+            return _gigaam_v4_model
         t0 = time.perf_counter()
-        if not _gigaam_v3_model_cached():
-            _download_gigaam_v3()
-        asr_path, vad_path = _gigaam_v3_paths(local_files_only=True)
+        if not _gigaam_v4_model_cached():
+            _download_gigaam_v4()
+        asr_path = _gigaam_v4_path(local_files_only=True)
 
         import onnx_asr
         import onnxruntime as rt
@@ -710,45 +713,34 @@ def _load_gigaam_v3():
         # Memory for activations must go back to the OS after every
         # dictation. With the default CPU arena ONNX Runtime keeps the
         # peak of the largest run alive until the session is destroyed
-        # (measured: +20 MB after a 12 s dictation, +155 MB after 60 s),
-        # and its default VAD batch of 8 padded segments multiplies that
-        # peak. Turning the arena off and decoding one segment at a time
-        # keeps the model resident and leaves only a few MB after a
-        # dictation instead of the growing high-water mark.
+        # (measured for the v3 export: +20 MB after a 12 s dictation and
+        # +155 MB after 60 s). Turning the arena off and decoding one
+        # bounded window at a time keeps the model resident without
+        # retaining the largest window's activation high-water mark.
         sess_options = rt.SessionOptions()
         sess_options.enable_cpu_mem_arena = False
-        logger.info("loading GigaAM v3 E2E RNNT INT8 …")
+        logger.info("loading GigaAM v4 E2E RNNT INT8 …")
         asr = onnx_asr.load_model(
-            "gigaam-v3-e2e-rnnt",
+            "gigaam-v4-e2e-rnnt",
             asr_path,
             quantization="int8",
             providers=providers,
             sess_options=sess_options,
         )
-        vad = onnx_asr.load_vad(
-            "silero", vad_path, providers=providers, sess_options=sess_options
-        )
-        # The shared recording trim keeps internal pauses at 600 ms. The
-        # default 100 ms VAD split would decode each such pause as a new
-        # utterance, producing false sentence breaks and losing 5.3-style
-        # numbers. Keep those pauses in one ASR context and retain enough
-        # lead-in audio for clean onsets and punctuation.
-        _gigaam_v3_model = asr.with_vad(
-            vad,
-            min_silence_duration_ms=700,
-            max_speech_duration_s=30,
-            speech_pad_ms=200,
-            batch_size=1,
-        )
+        # Token timestamps let the long-form path keep each word exactly
+        # once across overlapping windows instead of joining whole-string
+        # chunks blindly. Short recordings still use the same adapter;
+        # recognise() returns both .text and the timestamped token lists.
+        _gigaam_v4_model = asr.with_timestamps()
         dt = time.perf_counter() - t0
-        logger.info("gigaam v3 model loaded in %.1fs (will stay in RAM)", dt)
-        return _gigaam_v3_model
+        logger.info("gigaam v4 model loaded in %.1fs (will stay in RAM)", dt)
+        return _gigaam_v4_model
 
 
 def warm(model_kind: str = MODEL_KIND_LOCAL) -> None:
     """Force-load a local model (used by ``dictate-mac warmup``)."""
-    if model_kind == MODEL_KIND_GIGAAM_V3_E2E_RNNT:
-        _load_gigaam_v3()
+    if model_kind == MODEL_KIND_GIGAAM_V4_E2E_RNNT:
+        _load_gigaam_v4()
         return
     if model_kind == MODEL_KIND_GIGAAM:
         _run_on_mlx_thread(_load_gigaam)
@@ -764,8 +756,8 @@ def gigaam_loaded() -> bool:
     return _gigaam_model is not None
 
 
-def gigaam_v3_loaded() -> bool:
-    return _gigaam_v3_model is not None
+def gigaam_v4_loaded() -> bool:
+    return _gigaam_v4_model is not None
 
 
 def _audio_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
@@ -1153,26 +1145,180 @@ def _transcribe_gigaam_mlx(audio: np.ndarray) -> str:
     return text
 
 
-def _transcribe_gigaam_v3(audio: np.ndarray) -> str:
-    global _gigaam_v3_first_call_done
+_GIGAAM_V4_TERMINAL_PUNCTUATION = ".!?…"
+_GIGAAM_V4_CLOSING_PUNCTUATION = "\"'»”’)]}"
+_GIGAAM_V4_OPENING_PUNCTUATION = "\"'«„“‘([{"
+_GIGAAM_V4_ATTACHING_PUNCTUATION = ",.;:!?%)]}»”’…"
+
+
+def _gigaam_v4_window_spans(
+    duration_s: float,
+) -> list[tuple[float, float, float, float]]:
+    """Return ``(core_start, core_end, window_start, window_end)`` spans.
+
+    Each window is at most ``GIGAAM_V4_WINDOW_SECONDS`` and carries
+    ``GIGAAM_V4_CONTEXT_SECONDS`` of audio on both sides of its core, so
+    adjacent cores share no output but every boundary is heard with
+    context before and after it. The first and last windows are clipped
+    to the recording.
+    """
+    window_s = GIGAAM_V4_WINDOW_SECONDS
+    context_s = GIGAAM_V4_CONTEXT_SECONDS
+    core_s = window_s - 2.0 * context_s
+    if duration_s <= 0.0 or core_s <= 0.0:
+        return []
+    spans: list[tuple[float, float, float, float]] = []
+    core_start = 0.0
+    while core_start < duration_s:
+        core_end = min(core_start + core_s, duration_s)
+        spans.append(
+            (
+                core_start,
+                core_end,
+                max(0.0, core_start - context_s),
+                min(duration_s, core_end + context_s),
+            )
+        )
+        core_start = core_end
+    return spans
+
+
+def _gigaam_v4_word_units(
+    result, offset_s: float
+) -> list[tuple[str, float, float]]:
+    """Group timestamped tokens into words with recording-relative times.
+
+    GigaAM's SentencePiece stream starts each word with a leading-space
+    token; punctuation and subword continuations follow without one.
+    Grouping keeps a word and its trailing punctuation inseparable, which
+    lets the window stitcher assign the whole unit by its midpoint.
+    """
+    units: list[list] = []
+    tokens = getattr(result, "tokens", None) or []
+    starts = getattr(result, "timestamps", None) or []
+    ends = getattr(result, "end_timestamps", None) or []
+    for index, token in enumerate(tokens):
+        start = starts[index] if index < len(starts) else None
+        if start is None:
+            continue
+        end = ends[index] if index < len(ends) else None
+        start_s = offset_s + float(start)
+        end_s = offset_s + float(end if end is not None else start)
+        if not units or token[:1].isspace():
+            units.append([token, start_s, end_s])
+        else:
+            units[-1][0] += token
+            units[-1][2] = end_s
+    return [(str(text), float(start), float(end)) for text, start, end in units]
+
+
+def _gigaam_v4_ends_sentence(text: str) -> bool:
+    tail = text.rstrip().rstrip(_GIGAAM_V4_CLOSING_PUNCTUATION)
+    return tail.endswith(tuple(_GIGAAM_V4_TERMINAL_PUNCTUATION))
+
+
+def _gigaam_v4_capitalize_piece(piece: str) -> str:
+    """Uppercase the first letter after a sentence-final seam.
+
+    The first kept word of a later window can start lowercase when its
+    own audio context begins just after the previous window's sentence
+    end. The seam already carries the terminal punctuation, so restore
+    the sentence case there without touching any interior text.
+    """
+    for index, char in enumerate(piece):
+        if char.isspace() or char in _GIGAAM_V4_OPENING_PUNCTUATION:
+            continue
+        if char.isalpha():
+            if char.islower():
+                return piece[:index] + char.upper() + piece[index + 1 :]
+            return piece
+        break
+    return piece
+
+
+def _gigaam_v4_join_window_pieces(pieces: list[str]) -> str:
+    """Join per-window texts with sentence-case awareness at the seams."""
+    text = ""
+    for piece in pieces:
+        right = piece.lstrip()
+        if not right.strip():
+            continue
+        if not text:
+            text = right
+            continue
+        left = text.rstrip()
+        if _gigaam_v4_ends_sentence(left):
+            right = _gigaam_v4_capitalize_piece(right)
+        if (
+            right[0] in _GIGAAM_V4_ATTACHING_PUNCTUATION
+            or left[-1] in _GIGAAM_V4_OPENING_PUNCTUATION
+        ):
+            text = left + right
+        else:
+            text = f"{left} {right}"
+    return text.strip()
+
+
+def _gigaam_v4_transcribe_windows(
+    model, waveform: np.ndarray, duration_s: float
+) -> str:
+    """Decode a long buffer in overlapping windows and stitch by word time."""
+    sr = _ASR_SAMPLE_RATE
+    spans = _gigaam_v4_window_spans(duration_s)
+    pieces: list[str] = []
+    for core_start, core_end, window_start, window_end in spans:
+        start = max(0, int(round(window_start * sr)))
+        end = min(waveform.size, int(round(window_end * sr)))
+        if end <= start:
+            continue
+        result = model.recognize(waveform[start:end], sample_rate=sr)
+        units = _gigaam_v4_word_units(result, start / sr)
+        if not units and getattr(result, "text", "").strip():
+            raise RuntimeError(
+                "GigaAM v4 returned text without timestamped tokens"
+            )
+        kept: list[str] = []
+        for text, word_start, word_end in units:
+            midpoint = (word_start + word_end) / 2.0
+            if midpoint < core_start or midpoint > core_end:
+                continue
+            # Cores are half-open so a word on a boundary belongs to the
+            # next window; the final core must include its right edge.
+            if midpoint == core_end and core_end < duration_s:
+                continue
+            kept.append(text)
+        if kept:
+            pieces.append("".join(kept))
+    text = _gigaam_v4_join_window_pieces(pieces)
+    logger.info(
+        "gigaam v4 long-form: stitched %d overlapping windows (%.1fs audio)",
+        len(spans),
+        duration_s,
+    )
+    return text
+
+
+def _transcribe_gigaam_v4(audio: np.ndarray) -> str:
+    global _gigaam_v4_first_call_done
     if audio is None or audio.size == 0:
         return ""
-    model = _load_gigaam_v3()
+    model = _load_gigaam_v4()
     waveform = np.ascontiguousarray(audio, dtype=np.float32)
+    duration_s = waveform.size / _ASR_SAMPLE_RATE
 
     t0 = time.perf_counter()
-    segments = model.recognize(waveform, sample_rate=_ASR_SAMPLE_RATE)
-    text = " ".join(
-        segment_text
-        for segment in segments
-        if (segment_text := segment.text.strip())
-    )
-    dt = time.perf_counter() - t0
-    if not _gigaam_v3_first_call_done:
-        _gigaam_v3_first_call_done = True
-        logger.info("first gigaam v3 recognition done in %.2fs — model warm in RAM", dt)
+    if duration_s <= GIGAAM_V4_WINDOW_SECONDS:
+        text = model.recognize(
+            waveform, sample_rate=_ASR_SAMPLE_RATE
+        ).text.strip()
     else:
-        logger.info("gigaam v3 recognition done in %.2fs (%d chars)", dt, len(text))
+        text = _gigaam_v4_transcribe_windows(model, waveform, duration_s)
+    dt = time.perf_counter() - t0
+    if not _gigaam_v4_first_call_done:
+        _gigaam_v4_first_call_done = True
+        logger.info("first gigaam v4 recognition done in %.2fs — model warm in RAM", dt)
+    else:
+        logger.info("gigaam v4 recognition done in %.2fs (%d chars)", dt, len(text))
     return text
 
 
@@ -1189,7 +1335,7 @@ def transcribe(
     """Run ASR on a mono 16 kHz float32 buffer; return plain text.
 
     Dispatches to :func:`_transcribe_local`, :func:`_transcribe_gigaam`,
-    :func:`_transcribe_gigaam_v3` or :func:`_transcribe_api` based on
+    :func:`_transcribe_gigaam_v4` or :func:`_transcribe_api` based on
     ``model_kind``. Both the stock
     whisper repo and the Podlodka variants route through
     :func:`_transcribe_local`, which selects the weights directory by
@@ -1210,8 +1356,8 @@ def transcribe(
             language=language,
             timeout=api_timeout,
         )
-    if model_kind == MODEL_KIND_GIGAAM_V3_E2E_RNNT:
-        return _transcribe_gigaam_v3(audio)
+    if model_kind == MODEL_KIND_GIGAAM_V4_E2E_RNNT:
+        return _transcribe_gigaam_v4(audio)
     if model_kind == MODEL_KIND_GIGAAM:
         return _transcribe_gigaam(audio)
     return _transcribe_local(audio, language, model_kind)

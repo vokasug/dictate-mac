@@ -32,7 +32,7 @@ from dictate_mac.audio import SAMPLE_RATE, Recorder, trim_silence
 from dictate_mac.transcriber import (
     MODEL_KIND_API,
     MODEL_KIND_GIGAAM,
-    MODEL_KIND_GIGAAM_V3_E2E_RNNT,
+    MODEL_KIND_GIGAAM_V4_E2E_RNNT,
     MODEL_KIND_LOCAL,
     MODEL_KIND_PODLODKA_FP16,
     MODEL_KIND_PODLODKA_Q8,
@@ -40,7 +40,7 @@ from dictate_mac.transcriber import (
     _transcribe_api,
     check_api_model_available,
     gigaam_loaded,
-    gigaam_v3_loaded,
+    gigaam_v4_loaded,
     model_loaded,
     transcribe,
     warm,
@@ -182,14 +182,14 @@ def test_gigaam_asr_smoke() -> Result:
     return _check_asr_smoke("gigaam-asr-smoke", MODEL_KIND_GIGAAM)
 
 
-def test_gigaam_v3_model_load() -> Result:
+def test_gigaam_v4_model_load() -> Result:
     return _check_model_load(
-        "gigaam-v3-model-load", MODEL_KIND_GIGAAM_V3_E2E_RNNT, gigaam_v3_loaded
+        "gigaam-v4-model-load", MODEL_KIND_GIGAAM_V4_E2E_RNNT, gigaam_v4_loaded
     )
 
 
-def test_gigaam_v3_asr_smoke() -> Result:
-    return _check_asr_smoke("gigaam-v3-asr-smoke", MODEL_KIND_GIGAAM_V3_E2E_RNNT)
+def test_gigaam_v4_asr_smoke() -> Result:
+    return _check_asr_smoke("gigaam-v4-asr-smoke", MODEL_KIND_GIGAAM_V4_E2E_RNNT)
 
 
 def test_typer_dispatch() -> Result:
@@ -489,6 +489,55 @@ def test_config_invalid_endpoint_rejected() -> Result:
     )
 
 
+def test_config_v3_kind_migrates_to_v4() -> Result:
+    """A persisted v3 ONNX selection loads as the replacement v4 kind."""
+    from dictate_mac import config as config_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        target = Path(td) / "config.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "_v": 2,
+                    "language": "ru",
+                    "model_kind": "gigaam_v3_e2e_rnnt",
+                }
+            )
+        )
+        original = config_mod.config_path
+        try:
+            config_mod.config_path = lambda: target
+            loaded = config_mod.load()
+        finally:
+            config_mod.config_path = original
+
+        if loaded.model_kind != config_mod.MODEL_KIND_GIGAAM_V4_E2E_RNNT:
+            return Result(
+                "config-v3-kind-migration",
+                False,
+                f"legacy kind resolved to {loaded.model_kind!r}",
+            )
+        if loaded.language != "ru":
+            return Result(
+                "config-v3-kind-migration",
+                False,
+                f"language lost: {loaded.language!r}",
+            )
+        on_disk = json.loads(target.read_text())
+        if on_disk.get("model_kind") != "gigaam_v3_e2e_rnnt":
+            return Result(
+                "config-v3-kind-migration",
+                False,
+                "load() rewrote the file instead of leaving it for the next save",
+            )
+
+    return Result(
+        "config-v3-kind-migration",
+        True,
+        "gigaam_v3_e2e_rnnt loads as gigaam_v4_e2e_rnnt; language preserved",
+    )
+
+
 def test_config_missing_api_fields_when_kind_local() -> Result:
     """PersistedSettings with model_kind='local' accepts empty
     api_* fields; the same payload with model_kind='api' is rejected."""
@@ -527,7 +576,7 @@ def test_config_local_kinds_valid() -> Result:
 
     kinds = (
         config_mod.MODEL_KIND_GIGAAM,
-        config_mod.MODEL_KIND_GIGAAM_V3_E2E_RNNT,
+        config_mod.MODEL_KIND_GIGAAM_V4_E2E_RNNT,
         config_mod.MODEL_KIND_PODLODKA_FP16,
         config_mod.MODEL_KIND_PODLODKA_Q8,
     )
@@ -562,7 +611,7 @@ def test_config_local_kinds_valid() -> Result:
     return Result(
         "config-local-kinds",
         True,
-        "gigaam/gigaam_v3_e2e_rnnt/podlodka_fp16/podlodka_q8 valid "
+        "gigaam/gigaam_v4_e2e_rnnt/podlodka_fp16/podlodka_q8 valid "
         "without API fields; roundtrip preserves them",
     )
 
@@ -983,43 +1032,42 @@ def test_gigaam_dispatch() -> Result:
     )
 
 
-def test_gigaam_v3_dispatch() -> Result:
+def test_gigaam_v4_dispatch() -> Result:
     import dictate_mac.transcriber as t
 
     calls: dict = {}
 
-    def fake_v3(audio: np.ndarray) -> str:
-        calls["v3"] = audio.size
-        return "v3-text"
+    def fake_v4(audio: np.ndarray) -> str:
+        calls["v4"] = audio.size
+        return "v4-text"
 
     def fake_local(audio: np.ndarray, language: str, model_kind: str) -> str:
         calls["local"] = model_kind
         return "local-text"
 
-    real_v3, real_local = t._transcribe_gigaam_v3, t._transcribe_local
+    real_v4, real_local = t._transcribe_gigaam_v4, t._transcribe_local
     try:
-        t._transcribe_gigaam_v3 = fake_v3
+        t._transcribe_gigaam_v4 = fake_v4
         t._transcribe_local = fake_local
         audio = _synth_speech_like(seconds_total=1.0, speech_seconds=0.5)
         out = t.transcribe(
-            audio, language="ru", model_kind=t.MODEL_KIND_GIGAAM_V3_E2E_RNNT
+            audio, language="ru", model_kind=t.MODEL_KIND_GIGAAM_V4_E2E_RNNT
         )
     finally:
-        t._transcribe_gigaam_v3, t._transcribe_local = real_v3, real_local
+        t._transcribe_gigaam_v4, t._transcribe_local = real_v4, real_local
 
-    if out != "v3-text" or calls.get("v3") != audio.size or "local" in calls:
+    if out != "v4-text" or calls.get("v4") != audio.size or "local" in calls:
         return Result(
-            "gigaam-v3-dispatch",
+            "gigaam-v4-dispatch",
             False,
             f"routing wrong: out={out!r} calls={calls}",
         )
     return Result(
-        "gigaam-v3-dispatch", True, "RNNT kind bypasses the Whisper and CTC paths"
+        "gigaam-v4-dispatch", True, "RNNT kind bypasses the Whisper and CTC paths"
     )
 
 
-def test_gigaam_v3_load_contract() -> Result:
-    from importlib import resources as impresources
+def test_gigaam_v4_load_contract() -> Result:
     from unittest import mock
 
     import onnx_asr
@@ -1027,55 +1075,44 @@ def test_gigaam_v3_load_contract() -> Result:
     import dictate_mac.transcriber as t
 
     asr = mock.Mock()
-    segmented = mock.Mock()
-    asr.with_vad.return_value = segmented
-    vad = mock.Mock()
-    vad_path = str(impresources.files("silero_vad.data"))
+    timestamped = mock.Mock()
+    asr.with_timestamps.return_value = timestamped
     with (
-        mock.patch.object(t, "_gigaam_v3_model", None),
-        mock.patch.object(t, "_gigaam_v3_model_cached", return_value=True),
+        mock.patch.object(t, "_gigaam_v4_model", None),
+        mock.patch.object(t, "_gigaam_v4_model_cached", return_value=True),
         mock.patch(
             "huggingface_hub.snapshot_download", return_value="/pinned-asr"
         ) as snapshot_download,
         mock.patch.object(onnx_asr, "load_model", return_value=asr) as load_model,
-        mock.patch.object(onnx_asr, "load_vad", return_value=vad) as load_vad,
     ):
-        loaded = t._load_gigaam_v3()
+        loaded = t._load_gigaam_v4()
 
-    if loaded is not segmented:
-        return Result("gigaam-v3-load-contract", False, "VAD adapter was not returned")
+    if loaded is not timestamped:
+        return Result(
+            "gigaam-v4-load-contract", False, "timestamp adapter was not returned"
+        )
     snapshot_download.assert_called_once_with(
-        repo_id=t.GIGAAM_V3_REPO,
-        revision=t.GIGAAM_V3_REVISION,
-        allow_patterns=list(t.GIGAAM_V3_FILES),
+        repo_id=t.GIGAAM_V4_REPO,
+        revision=t.GIGAAM_V4_REVISION,
+        allow_patterns=list(t.GIGAAM_V4_FILES),
         local_files_only=True,
     )
     load_model.assert_called_once_with(
-        "gigaam-v3-e2e-rnnt",
+        "gigaam-v4-e2e-rnnt",
         "/pinned-asr",
         quantization="int8",
         providers=["CPUExecutionProvider"],
         sess_options=mock.ANY,
     )
-    load_vad.assert_called_once_with(
-        "silero", vad_path, providers=["CPUExecutionProvider"], sess_options=mock.ANY
-    )
     # The arena keeps the peak activation memory of the largest dictation
     # alive until the session is destroyed, so it must stay off.
     if load_model.call_args.kwargs["sess_options"].enable_cpu_mem_arena:
-        return Result("gigaam-v3-load-contract", False, "CPU memory arena left enabled")
-    asr.with_vad.assert_called_once_with(
-        vad,
-        min_silence_duration_ms=700,
-        max_speech_duration_s=30,
-        speech_pad_ms=200,
-        batch_size=1,
-    )
+        return Result("gigaam-v4-load-contract", False, "CPU memory arena left enabled")
+    asr.with_timestamps.assert_called_once_with()
     return Result(
-        "gigaam-v3-load-contract",
+        "gigaam-v4-load-contract",
         True,
-        "pinned ASR + Silero VAD (700 ms split, 30 s max, 200 ms pad, "
-        "batch 1, arena off)",
+        "pinned v4 E2E RNNT INT8 with token timestamps; CPU arena off",
     )
 
 
@@ -1175,45 +1212,79 @@ def test_cache_ref_contract() -> Result:
     )
 
 
-def test_gigaam_v3_longform_adapter() -> Result:
+def test_gigaam_v4_window_stitching() -> Result:
     from types import SimpleNamespace
     from unittest import mock
 
     import dictate_mac.transcriber as t
 
-    captured: dict = {}
+    def result(tokens, offset: float = 0.0):
+        starts = [start for _, start, _ in tokens]
+        ends = [end for _, _, end in tokens]
+        return SimpleNamespace(
+            tokens=[text for text, _, _ in tokens],
+            timestamps=[start - offset for start in starts],
+            end_timestamps=[end - offset for end in ends],
+            text="".join(text for text, _, _ in tokens),
+        )
+
+    first = result(
+        [
+            (" Привет", 1.0, 1.5),
+            (",", 1.6, 1.7),
+            (" мир", 2.0, 2.5),
+            (".", 2.6, 2.7),
+            (" Общая", 19.0, 19.5),
+            (" конец", 21.0, 21.5),
+            (".", 21.6, 21.7),
+        ]
+    )
+    middle = result(
+        [
+            (" мир", 16.0, 16.5),
+            (".", 16.6, 16.7),
+            (" Общая", 19.0, 19.5),
+            (" конец", 21.0, 21.5),
+            (".", 21.6, 21.7),
+            (" Вторая", 38.0, 38.5),
+            (".", 38.6, 38.7),
+            (" фраза", 41.0, 41.5),
+        ],
+        offset=15.0,
+    )
+    last = result(
+        [
+            (" Вторая", 38.0, 38.5),
+            (".", 38.6, 38.7),
+            (" фраза", 41.0, 41.5),
+            (".", 41.6, 41.7),
+        ],
+        offset=35.0,
+    )
 
     class FakeAdapter:
         def recognize(self, audio: np.ndarray, *, sample_rate: int):
-            captured["samples"] = audio.size
-            captured["dtype"] = audio.dtype
-            captured["sample_rate"] = sample_rate
-            return iter(
-                (
-                    SimpleNamespace(text=" Привет,"),
-                    SimpleNamespace(text="мир! "),
-                    SimpleNamespace(text=" "),
-                )
-            )
+            return {
+                25 * SAMPLE_RATE: first,
+                30 * SAMPLE_RATE: middle,
+                10 * SAMPLE_RATE: last,
+            }[audio.size]
 
-    with mock.patch.object(t, "_load_gigaam_v3", return_value=FakeAdapter()):
+    with mock.patch.object(t, "_load_gigaam_v4", return_value=FakeAdapter()):
         audio = np.zeros(45 * SAMPLE_RATE, dtype=np.float32)
-        out = t._transcribe_gigaam_v3(audio)
+        out = t._transcribe_gigaam_v4(audio)
 
-    if out != "Привет, мир!" or captured != {
-        "samples": 45 * SAMPLE_RATE,
-        "dtype": np.dtype(np.float32),
-        "sample_rate": SAMPLE_RATE,
-    }:
+    if out != "Привет, мир. Общая конец. Вторая. Фраза.":
         return Result(
-            "gigaam-v3-longform-adapter",
+            "gigaam-v4-window-stitching",
             False,
-            f"out={out!r} captured={captured}",
+            f"stitched output wrong: {out!r}",
         )
     return Result(
-        "gigaam-v3-longform-adapter",
+        "gigaam-v4-window-stitching",
         True,
-        "45 s NumPy buffer goes through VAD adapter; segments join cleanly",
+        "45 s buffer decoded in 25/30/10 s windows; overlaps deduplicated "
+        "and the post-sentence seam is capitalised",
     )
 
 
@@ -1777,12 +1848,13 @@ def run_all(*, with_mic: bool = True, language: str = "auto") -> List[Result]:
         lambda: test_asr_smoke(language=language),
         test_gigaam_model_load,
         test_gigaam_asr_smoke,
-        test_gigaam_v3_model_load,
-        test_gigaam_v3_asr_smoke,
+        test_gigaam_v4_model_load,
+        test_gigaam_v4_asr_smoke,
         test_typer_dispatch,
         test_paste_clipboard_roundtrip,
         test_ssl_certifi_on_disk,
         test_config_v1_migration_keeps_language,
+        test_config_v3_kind_migrates_to_v4,
         test_config_invalid_endpoint_rejected,
         test_config_missing_api_fields_when_kind_local,
         test_config_local_kinds_valid,
@@ -1792,10 +1864,10 @@ def run_all(*, with_mic: bool = True, language: str = "auto") -> List[Result]:
         test_api_transcribe_omits_language_when_auto,
         test_models_endpoint_check_accepts_and_rejects,
         test_gigaam_dispatch,
-        test_gigaam_v3_dispatch,
-        test_gigaam_v3_load_contract,
+        test_gigaam_v4_dispatch,
+        test_gigaam_v4_load_contract,
         test_cache_ref_contract,
-        test_gigaam_v3_longform_adapter,
+        test_gigaam_v4_window_stitching,
         test_whisper_decode_options,
         test_gigaam_chunking,
         test_podlodka_dispatch,

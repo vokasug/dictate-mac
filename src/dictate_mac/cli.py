@@ -27,7 +27,7 @@ from dictate_mac.config import (
     MODEL_KINDS,
     MODEL_KIND_API,
     MODEL_KIND_GIGAAM,
-    MODEL_KIND_GIGAAM_V3_E2E_RNNT,
+    MODEL_KIND_GIGAAM_V4_E2E_RNNT,
     MODEL_KIND_LOCAL,
     normalize_endpoint,
 )
@@ -94,8 +94,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "Whisper-Podlodka-Turbo fine-tune (ru/en with punctuation) "
             "in-process at the given quantization. 'gigaam' runs the "
             "GigaAM multilingual CTC model in-process (ru/en/kk/ky/uz; "
-            "ignores --language). 'gigaam_v3_e2e_rnnt' runs GigaAM v3 "
-            "E2E RNNT INT8 with punctuation (ignores --language). "
+            "ignores --language). 'gigaam_v4_e2e_rnnt' runs GigaAM v4 "
+            "E2E RNNT INT8 for Russian and English, with punctuation "
+            "and numbers (ignores --language). "
             "'api' POSTs 16 kHz mono WAVs to a "
             "OpenAI-compatible endpoint; requires --api-endpoint, "
             "--api-key and --model-id. The CLI does NOT verify the "
@@ -221,13 +222,13 @@ def _download_model(model_kind: str = MODEL_KIND_LOCAL) -> None:
     """
     from dictate_mac import transcriber
 
-    if model_kind == MODEL_KIND_GIGAAM_V3_E2E_RNNT:
+    if model_kind == MODEL_KIND_GIGAAM_V4_E2E_RNNT:
         logger.info(
             "downloading %s (revision %s) …",
-            transcriber.GIGAAM_V3_REPO,
-            transcriber.GIGAAM_V3_REVISION,
+            transcriber.GIGAAM_V4_REPO,
+            transcriber.GIGAAM_V4_REVISION,
         )
-        transcriber._download_gigaam_v3()
+        transcriber._download_gigaam_v4()
         logger.info("download complete")
         return
 

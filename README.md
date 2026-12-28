@@ -15,9 +15,10 @@ Voice dictation for macOS with **six ASR backends** selectable at runtime:
   multilingual CTC model running in-process via MLX (~1.4 GB RAM,
   fully offline, Russian / English / Kazakh / Kyrgyz / Uzbek
   auto-detected).
-- **Local GigaAM v3 E2E RNNT INT8** — an ONNX conversion of
-  `ai-sage/GigaAM-v3` (`e2e_rnnt`) running in-process on CPU (~0.9 GB
-  RAM, fully offline after download, punctuation and text normalization).
+- **Local GigaAM v4 E2E RNNT INT8** — an ONNX conversion of
+  `ai-sage/GigaAM-v4` (`rnnt`, e2e head) running in-process on CPU
+  (~0.95 GB RAM, fully offline after download, Russian and English,
+  punctuation, capitalization and number normalization).
 - **API** — any OpenAI-compatible `/v1/audio/transcriptions` endpoint
   (your gateway, a hosted service, …). No ASR model loaded; only audio
   is uploaded per recording.
@@ -67,9 +68,9 @@ To *run* dictate-mac:
 - **macOS 13 Ventura** or newer
 - **8 GB RAM** or more
 - Any working microphone (the built-in one is fine)
-- ~302 MB for the `.app` itself, plus an optional download for the
+- ~298 MB for the `.app` itself, plus an optional download for the
   selected local backend's weights (~1.5 GB Whisper, ~1.5 GB Podlodka
-  fp16, ~0.8 GB Podlodka q8, ~1.2 GB GigaAM, or ~226 MB GigaAM v3 RNNT;
+  fp16, ~0.8 GB Podlodka q8, ~1.2 GB GigaAM, or ~253 MB GigaAM v4 RNNT;
   downloaded on first launch of the matching local mode; **API** mode
   needs no extra disk)
 - Internet access only for the first local-model download — API mode
@@ -91,14 +92,14 @@ GitHub release, copy it into `/Applications`, and open it.
 
 ### 1. Download
 
-[`DictateMac-v0.10.5-macos.zip`](https://github.com/vokasug/dictate-mac/releases/latest/download/DictateMac-v0.10.5-macos.zip)
+[`DictateMac-v0.11.0-macos.zip`](https://github.com/vokasug/dictate-mac/releases/latest/download/DictateMac-v0.11.0-macos.zip)
 from the [latest release](https://github.com/vokasug/dictate-mac/releases/latest).
-Compressed download is ~104 MB; the extracted `.app` is ~302 MB.
+Compressed download is ~101 MB; the extracted `.app` is ~298 MB.
 
 Verify the download with the bundled `.sha256`:
 
 ```bash
-shasum -a 256 DictateMac-v0.10.5-macos.zip
+shasum -a 256 DictateMac-v0.11.0-macos.zip
 # compare with the contents of the .sha256 file from the same release
 ```
 
@@ -107,7 +108,7 @@ shasum -a 256 DictateMac-v0.10.5-macos.zip
 Double-click the zip in Finder, or from a terminal:
 
 ```bash
-open DictateMac-v0.10.5-macos.zip   # expands to ./DictateMac.app
+open DictateMac-v0.11.0-macos.zip   # expands to ./DictateMac.app
 mv DictateMac.app /Applications/   # optional — keeps the .app
                                   # alongside your other apps
 open /Applications/DictateMac.app
@@ -145,10 +146,11 @@ plus English / Kazakh / Kyrgyz / Uzbek), click the menu icon →
 **Model (changing will restart app)** → **Local GigaAM**. The app
 restarts and downloads the ~1.2 GB weights on first use.
 
-For GigaAM v3 with punctuation, capitalization and text normalization,
-choose **Local GigaAM v3 E2E RNNT INT8**. The app downloads approximately
-226 MB of ASR weights and runs them locally on CPU. Its segmentation VAD
-is included in the app.
+For GigaAM v4 with punctuation, capitalization and text normalization,
+choose **Local GigaAM v4 E2E RNNT INT8**. The app downloads approximately
+253 MB of ASR weights and runs them locally on CPU. It handles Russian
+and English and keeps multi-minute dictations in overlapping context
+windows, so there are no hard 30-second breaks.
 
 To use an external service instead:
 
@@ -224,7 +226,7 @@ The result is fully self-contained — everything except the selected
 local ASR weights (downloaded at first launch) is bundled. A final
 privacy audit fails the build if any release file still embeds a
 build-machine path.
-**Bundle size: ~302 MB with uv CPython 3.13.** Dev-side details (stubs, post-build strip
+**Bundle size: ~298 MB with uv CPython 3.13.** Dev-side details (stubs, post-build strip
 pass, install_name / signature rewrites) are documented inline in
 `setup.py` and `build.sh`.
 
@@ -283,7 +285,7 @@ Model (changing will restart app)
   Local Whisper Podlodka fp16 (evilfreelancer/whisper-podlodka-turbo-MLX)
   Local Whisper Podlodka q8 (evilfreelancer/whisper-podlodka-turbo-MLX)
   Local GigaAM (ai-babai/gigaam-multilingual-mlx)
-  Local GigaAM v3 E2E RNNT INT8 (istupakov/gigaam-v3-onnx)
+  Local GigaAM v4 E2E RNNT INT8 (istupakov/gigaam-v4-onnx)
   API (https://<your-host>/v1)
 ─────────────────
 Recognition language: Auto-detect
@@ -313,7 +315,7 @@ Quit
 | `Local Whisper Podlodka fp16 (...)` | Clickable. Switches to the Whisper-Podlodka-Turbo fine-tune (ru/en with punctuation) at full fp16 precision and restarts the daemon. |
 | `Local Whisper Podlodka q8 (...)` | Clickable. Same model at 8-bit quantization — about half the RAM of fp16 with near-identical quality. |
 | `Local GigaAM (...)`       | Clickable. Switches to the local GigaAM multilingual CTC backend and restarts the daemon. The Recognition-language menu is disabled while this backend is active (the model has no language parameter). |
-| `Local GigaAM v3 E2E RNNT INT8 (...)` | Clickable. Switches to the local GigaAM v3 RNNT ONNX backend with punctuation and normalization, then restarts the daemon. The Recognition-language menu is disabled. |
+| `Local GigaAM v4 E2E RNNT INT8 (...)` | Clickable. Switches to the local GigaAM v4 RNNT ONNX backend with punctuation, capitalization and number normalization, then restarts the daemon. The Recognition-language menu is disabled. |
 | `API (<endpoint>)`         | Clickable. Opens the API credentials dialog (Endpoint / API key / Model ID). On a successful OK the dialog GETs `<endpoint>/models` to verify the endpoint + model id, persists the values, switches the active backend to API, and restarts the daemon. |
 | `Recognition language: <X>`| Clickable. Opens a submenu of `Auto-detect` and the 100 ISO-639-1 languages Whisper supports. Selecting one persists the choice and applies to the next recording (no restart). |
 | `Text insertion method`    | Disabled, descriptive header.                        |
@@ -335,15 +337,14 @@ Quit
 - `Starting…` — process launched, running import-time setup.
 - `Downloading whisper model…` / `Downloading Podlodka fp16 model…` /
   `Downloading Podlodka q8 model…` / `Downloading GigaAM model…` /
-  `Downloading GigaAM v3 RNNT model…` — first-run HF download of the
+  `Downloading GigaAM v4 RNNT model…` — first-run HF download of the
   active local backend (skipped in API mode and on subsequent launches).
 - `Loading whisper into RAM…` / `Loading Podlodka fp16 into RAM…` /
   `Loading Podlodka q8 into RAM…` / `Loading GigaAM into RAM…` /
-  `Loading GigaAM v3 RNNT into RAM…` — model weights are being loaded
+  `Loading GigaAM v4 RNNT into RAM…` — model weights are being loaded
   (~30–60 s cold, ~2 s from cache). Skipped in API mode.
 - `Ready` — Right Option is armed. The audio-trimming silero-vad is
   NOT pre-loaded here — it warms up lazily on the first recording.
-  GigaAM v3's separate segmentation VAD loads with its ASR model.
 - `Recording…` — recording is in progress.
 - `Transcribing…` — ASR backend is running on the captured clip.
 - `Typing…` — recognised text is being injected keystroke by
@@ -364,7 +365,7 @@ reload. For the API backend the choice is also forwarded on every
 request (see [API](#api)). The menu is disabled for both **GigaAM**
 backends because neither accepts a language parameter. The multilingual
 CTC model detects Russian / English / Kazakh / Kyrgyz / Uzbek itself;
-GigaAM v3 E2E RNNT is primarily a Russian model with English support.
+GigaAM v4 E2E RNNT supports Russian and English.
 
 The submenu lists `Auto-detect` first, then the 100 ISO-639-1
 languages Whisper supports, sorted alphabetically by their English
@@ -448,30 +449,37 @@ in the **Transcribing** step.
 - **Restart on switch:** same as Whisper — a menu click restarts
   the daemon.
 
-### Local GigaAM v3 E2E RNNT INT8
+### Local GigaAM v4 E2E RNNT INT8
 
-- **What it does:** runs `gigaam-v3-e2e-rnnt` through `onnx-asr`
-  using the pinned INT8 conversion at `istupakov/gigaam-v3-onnx`,
-  derived from `ai-sage/GigaAM-v3` revision `e2e_rnnt`. Inference uses
-  ONNX Runtime's CPU provider; PyTorch and Transformers are not needed.
-- **Cost:** approximately 0.8–0.9 GB RAM after warmup on Apple Silicon.
-- **Disk:** approximately 226 MB of ASR weights downloaded to
-  `~/.cache/huggingface/hub/` at a pinned revision. Silero VAD is reused
-  from the bundled `silero-vad` package, so it needs no separate download.
+- **What it does:** runs `gigaam-v4-e2e-rnnt` through `onnx-asr`
+  using the pinned INT8 conversion at `istupakov/gigaam-v4-onnx`,
+  derived from `ai-sage/GigaAM-v4` revision `rnnt`. The shared encoder
+  feeds the e2e head (punctuation, capitalization, numbers), so raw and
+  e2e do not require two models. Inference uses ONNX Runtime's CPU
+  provider; PyTorch and Transformers are not needed.
+- **Cost:** about 0.55 GB resident after load and about 0.9 GB peak
+  during a multi-minute dictation on Apple Silicon.
+- **Disk:** approximately 253 MB of ASR weights downloaded to
+  `~/.cache/huggingface/hub/` at a pinned commit.
 - **Network:** none after the first complete ASR download.
-- **Languages:** primarily Russian, with English support; there is no
-  language selector, so the Recognition-language menu is disabled.
+- **Languages:** Russian and English; there is no language selector, so
+  the Recognition-language menu is disabled.
 - **Output:** punctuation, capitalization and text normalization are
   produced directly by the end-to-end model.
-- **Long dictations:** the bundled Silero VAD segments audio into chunks
-  of at most 30 seconds and the resulting texts are joined in order.
-  Pauses preserved by the recording trim stay in one recognition context;
-  200 ms of speech padding protects phrase onsets and punctuation.
+- **Long dictations:** GigaAM v4 is decoded in overlapping 30-second
+  windows with 5 seconds of speech context on both sides of each 20-second
+  core. Token timestamps assign each word to exactly one window, so a
+  seam never cuts a word or repeats one. A seam that follows a completed
+  sentence restores the next word's capital letter. This keeps context
+  and punctuation continuous for recordings of any length while holding
+  activation memory to that of a single 30-second window. The shared
+  recording trim still shortens long pauses before ASR; GigaAM itself
+  adds no second VAD.
 - **Restart on switch:** same as the other local backends.
 
 > **Hub cache safety.** Local weights are fetched by pinned commit
 > (the stock Whisper model by its default branch, GigaAM by its
-> release tag). After every download the app writes its own ref,
+> pinned revision). After every download the app writes its own ref,
 > `refs/dictate-mac`, into the repository's cache directory, so
 > `hf cache prune` no longer sees the snapshot as detached and
 > deletes the model it is about to use. One ref per repository is
@@ -559,9 +567,9 @@ Schema v2 contents look like:
 - `_v` is the schema version (currently `2`).
 - `language` is either an ISO-639-1 code (`"ru"`, `"en"`, …) or the
   sentinel `"auto"`. Ignored for `"gigaam"` and
-  `"gigaam_v3_e2e_rnnt"`.
+  `"gigaam_v4_e2e_rnnt"`.
 - `model_kind` is `"local"` (default, Whisper), `"podlodka_fp16"`,
-  `"podlodka_q8"`, `"gigaam"`, `"gigaam_v3_e2e_rnnt"`, or `"api"`.
+  `"podlodka_q8"`, `"gigaam"`, `"gigaam_v4_e2e_rnnt"`, or `"api"`.
 - The remaining three fields are only meaningful with
   `model_kind=api`.
 - `output_backend` is `"quartz"` (default, character-by-character
@@ -575,7 +583,10 @@ Schema v2 contents look like:
 
 Older configs written by v0.2.x (schema v1, only `language`) load
 unchanged — the missing fields default to `local` and empty strings,
-and the very next save rewrites the file as v2.
+and the very next save rewrites the file as v2. A config that still
+selects the retired `"gigaam_v3_e2e_rnnt"` backend loads with
+`"gigaam_v4_e2e_rnnt"` selected and keeps its language; the next save
+rewrites it in the current form.
 
 If the file is present but invalid (malformed JSON, a non-string
 `language` field, an unknown `model_kind`, or a malformed API
@@ -601,12 +612,12 @@ binary and the source venv:
 Common flags (before or after the subcommand): `--quiet`,
 `--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}`,
 `--output {quartz,paste,osascript}`, `--language {auto|<iso-639-1>}`,
-`--model-kind {local,podlodka_fp16,podlodka_q8,gigaam,gigaam_v3_e2e_rnnt,api}`,
+`--model-kind {local,podlodka_fp16,podlodka_q8,gigaam,gigaam_v4_e2e_rnnt,api}`,
 `--api-endpoint <url>`, `--api-key <key>`, `--model-id <id>`. The
 last three are meaningful only with `--model-kind=api`; `daemon`
 refuses to start without the three required values when `api` is
 selected. `--language` is ignored with `--model-kind=gigaam` and
-`--model-kind=gigaam_v3_e2e_rnnt`. CLI runs do not read or write the
+`--model-kind=gigaam_v4_e2e_rnnt`. CLI runs do not read or write the
 persisted config file — language and ASR settings are taken from flags
 directly.
 
@@ -619,8 +630,8 @@ dictate-mac daemon --language=ru
 # Local GigaAM backend (Russian auto-detected by the model):
 dictate-mac daemon --model-kind=gigaam
 
-# Local GigaAM v3 RNNT with punctuation and normalization:
-dictate-mac daemon --model-kind=gigaam_v3_e2e_rnnt
+# Local GigaAM v4 RNNT with punctuation and normalization:
+dictate-mac daemon --model-kind=gigaam_v4_e2e_rnnt
 
 # Podlodka fine-tune at 8-bit quantization, Russian:
 dictate-mac daemon --model-kind=podlodka_q8 --language=ru
@@ -642,8 +653,8 @@ dictate-mac daemon --output=paste
 # Pre-download the GigaAM weights without starting the daemon:
 dictate-mac warmup --model-kind=gigaam --skip-mic-test
 
-# Pre-download GigaAM v3 RNNT (its segmentation VAD is already bundled):
-dictate-mac warmup --model-kind=gigaam_v3_e2e_rnnt --skip-mic-test
+# Pre-download GigaAM v4 RNNT and its tokenizer:
+dictate-mac warmup --model-kind=gigaam_v4_e2e_rnnt --skip-mic-test
 
 # Pre-download the Podlodka q8 weights without starting the daemon:
 dictate-mac warmup --model-kind=podlodka_q8 --skip-mic-test
@@ -685,9 +696,9 @@ local-model load is skipped, `Ready` arrives within a second, and each
 recording is POSTed to the configured gateway. silero-vad loads lazily
 on the first recording. Whisper recognitions take ~3 s on
 M1; GigaAM CTC is typically faster on its five supported languages;
-GigaAM v3 RNNT runs on CPU and uses additional VAD segmentation for
-long recordings; API mode takes only the gateway round-trip (typically
-0.3–1 s).
+GigaAM v4 RNNT runs on CPU and decodes long recordings as overlapping
+context windows with timestamp-based stitching; API mode takes only the
+gateway round-trip (typically 0.3–1 s).
 
 The rationale behind each of these choices is documented inline in
 the source modules (see [Development](#development)).
@@ -708,15 +719,16 @@ Exit code 0 if all checks pass, 1 otherwise. Each check prints a
 PASS/FAIL line with a one-line detail; the checks are
 `model-load`, `vad-silence`, `vad-speech-like`, `vad-pause-clamp`,
 `asr-smoke`,
-  `gigaam-model-load`, `gigaam-asr-smoke`, `gigaam-v3-model-load`,
-  `gigaam-v3-asr-smoke`, `typer-dispatch`,
+  `gigaam-model-load`, `gigaam-asr-smoke`, `gigaam-v4-model-load`,
+  `gigaam-v4-asr-smoke`, `typer-dispatch`,
 `paste-clipboard-roundtrip`,
-`ssl-certifi`, `config-v1-migration`, `config-invalid-endpoint`,
+`ssl-certifi`, `config-v1-migration`, `config-v3-kind-migration`,
+`config-invalid-endpoint`,
 `config-api-required-when-api`, `config-local-kinds`,
 `audio-wav-roundtrip`, `last-recording-wav`, `api-transcribe-headers`,
   `api-transcribe-auto-language`, `api-models-check`, `gigaam-dispatch`,
-  `gigaam-v3-dispatch`, `gigaam-v3-load-contract`,
-  `gigaam-v3-longform-adapter`, `whisper-decode-options`,
+  `gigaam-v4-dispatch`, `gigaam-v4-load-contract`,
+  `gigaam-v4-window-stitching`, `whisper-decode-options`,
   `gigaam-chunking`, `podlodka-dispatch`,
 `warmup-retry`, `error-marker`, `recorder-portaudio-retry`,
 `hotkey-escape-event`,
@@ -736,7 +748,7 @@ plus an optional `mic-roundtrip`.
 | `Model download failed — press Right Option to retry` | The first-run download failed (no network, DNS/VPN hiccup, HF outage) | Bring the network up and press **Right Option** — the warmup re-runs without an app restart. Check the log via **Open log file** if it keeps failing. |
 | `mlx` fails to install / load | Python 3.14 (no wheel) | Recreate venv: `uv venv --python 3.13 .venv --force && uv pip install -e .` |
 | API mode returns HTTP 429 | The OpenAI-compatible gateway is rate-limiting | Some gateways (e.g. `whisper-large-v3-turbo`) have a 1-request-per-10-15-seconds cap on certain upstream providers. Switch the menu to a different model id, or to Local if the same model is acceptable. |
-| Too much RAM usage | A local backend occupies ~0.8–2.0 GB permanently | API mode doesn't load any ASR weights; GigaAM v3 RNNT INT8 uses about 0.8–0.9 GB, and Podlodka q8 is the lightest Whisper-family option (~1.1 GB). Switch if RAM is tight. |
+| Too much RAM usage | A local backend occupies ~0.8–2.0 GB permanently | API mode doesn't load any ASR weights; GigaAM v4 RNNT INT8 uses about 0.9 GB at peak on long dictations, and Podlodka q8 is the lightest Whisper-family option (~1.1 GB). Switch if RAM is tight. |
 
 ## Uninstall & known limitations
 
@@ -751,8 +763,7 @@ rm -rf ~/Library/Logs/dictate-mac
 rm -rf ~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo
 rm -rf ~/.cache/huggingface/hub/models--evilfreelancer--whisper-podlodka-turbo-MLX
 rm -rf ~/.cache/huggingface/hub/models--ai-babai--gigaam-multilingual-mlx
-rm -rf ~/.cache/huggingface/hub/models--istupakov--gigaam-v3-onnx
-rm -rf ~/.cache/huggingface/hub/models--istupakov--silero-vad-onnx
+rm -rf ~/.cache/huggingface/hub/models--istupakov--gigaam-v4-onnx
 ```
 
 You can leave the granted Privacy & Security permissions in place —
@@ -765,14 +776,14 @@ revoke `com.local.dictate-mac` in
 - RAM is held permanently after the first startup **when using a
   local backend**: ~1.8–2.0 GB for Whisper, ~1.8 GB for Podlodka fp16,
   ~1.1 GB for Podlodka q8, ~1.4 GB for GigaAM CTC, and ~0.8–0.9 GB for
-  GigaAM v3 RNNT INT8. The API backend doesn't load any ASR weights
+  GigaAM v4 RNNT INT8. The API backend doesn't load any ASR weights
   into memory; its startup is instantaneous and can run on Mac models
   where the local weights aren't downloaded.
 - GigaAM multilingual CTC emits lowercase text without punctuation and
-  supports only Russian, English, Kazakh, Kyrgyz and Uzbek. GigaAM v3
-  E2E RNNT adds punctuation, capitalization and normalization but is
-  primarily intended for Russian with English support — use Whisper,
-  Podlodka or API for other languages.
+  supports only Russian, English, Kazakh, Kyrgyz and Uzbek. GigaAM v4
+  E2E RNNT adds punctuation, capitalization and normalization and
+  supports Russian and English — use Whisper, Podlodka or API for other
+  languages.
 - The Podlodka fine-tune is strongest on Russian and English; on
   other languages stock Whisper (or the API backend) remains the
   better choice.
@@ -798,7 +809,7 @@ revoke `com.local.dictate-mac` in
   before launch. Grant it in System Settings → Privacy & Security →
   Input Monitoring, then Quit + reopen DictateMac.
 - Switching the ASR backend (**Local Whisper** ↔ **Local Whisper
-  Podlodka** ↔ **Local GigaAM** ↔ **Local GigaAM v3 RNNT** ↔ **API**)
+  Podlodka** ↔ **Local GigaAM** ↔ **Local GigaAM v4 RNNT** ↔ **API**)
   always triggers a restart. The menu click is automatic.
 - Python 3.13.x only; 3.14 is unsupported because `mlx` does not yet
   ship a wheel for it.

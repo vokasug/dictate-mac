@@ -20,7 +20,7 @@ v1 (legacy) — recognised for read but never written by the current code:
 v2 (current) — produced on every save:
 
     ``{"_v": 2, "language": ..., "model_kind": "local|podlodka_fp16|
-       podlodka_q8|gigaam|gigaam_v3_e2e_rnnt|api",
+       podlodka_q8|gigaam|gigaam_v4_e2e_rnnt|api",
        "api_endpoint": ..., "api_key": ..., "api_model_id": ...,
        "output_backend": "quartz|paste|osascript",
        "paste_restore_clipboard": true|false}``
@@ -30,6 +30,9 @@ persisted language is preserved untouched. v2 files written before
 ``output_backend`` existed load as ``output_backend="quartz"``; files
 without ``paste_restore_clipboard`` load as ``true``. Subsequent saves
 rewrite the file in the current form — no manual migration needed.
+The retired ``gigaam_v3_e2e_rnnt`` kind is read as its replacement,
+``gigaam_v4_e2e_rnnt``, so an existing backend selection survives an
+upgrade without editing the config by hand.
 
 Behaviour
 ---------
@@ -73,16 +76,23 @@ MODEL_KIND_LOCAL = "local"
 MODEL_KIND_PODLODKA_FP16 = "podlodka_fp16"
 MODEL_KIND_PODLODKA_Q8 = "podlodka_q8"
 MODEL_KIND_GIGAAM = "gigaam"
-MODEL_KIND_GIGAAM_V3_E2E_RNNT = "gigaam_v3_e2e_rnnt"
+MODEL_KIND_GIGAAM_V4_E2E_RNNT = "gigaam_v4_e2e_rnnt"
 MODEL_KIND_API = "api"
 MODEL_KINDS = (
     MODEL_KIND_LOCAL,
     MODEL_KIND_PODLODKA_FP16,
     MODEL_KIND_PODLODKA_Q8,
     MODEL_KIND_GIGAAM,
-    MODEL_KIND_GIGAAM_V3_E2E_RNNT,
+    MODEL_KIND_GIGAAM_V4_E2E_RNNT,
     MODEL_KIND_API,
 )
+
+# Backend ids from older config files. The v3 ONNX backend was replaced
+# by v4 in place; keep the persisted choice working without keeping the
+# retired backend itself around.
+LEGACY_MODEL_KIND_ALIASES = {
+    "gigaam_v3_e2e_rnnt": MODEL_KIND_GIGAAM_V4_E2E_RNNT,
+}
 
 OUTPUT_BACKEND_QUARTZ = "quartz"
 OUTPUT_BACKEND_PASTE = "paste"
@@ -294,13 +304,29 @@ def _read(path: Path) -> Optional[PersistedSettings]:
         )
         return None
 
-    model_kind = data.get("model_kind", MODEL_KIND_LOCAL)
-    if not isinstance(model_kind, str) or model_kind not in MODEL_KINDS:
+    raw_model_kind = data.get("model_kind", MODEL_KIND_LOCAL)
+    if not isinstance(raw_model_kind, str):
+        logger.warning(
+            "config %s has non-string model_kind %r; leaving file "
+            "intact and falling back to defaults",
+            path,
+            raw_model_kind,
+        )
+        return None
+    model_kind = LEGACY_MODEL_KIND_ALIASES.get(raw_model_kind, raw_model_kind)
+    if model_kind != raw_model_kind:
+        logger.info(
+            "config %s selects retired model_kind %r — using %r",
+            path,
+            raw_model_kind,
+            model_kind,
+        )
+    if model_kind not in MODEL_KINDS:
         logger.warning(
             "config %s has unsupported model_kind %r; leaving file "
             "intact and falling back to defaults",
             path,
-            model_kind,
+            raw_model_kind,
         )
         return None
 
